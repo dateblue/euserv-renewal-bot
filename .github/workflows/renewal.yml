@@ -97,11 +97,13 @@ jobs:
           echo "连续 $MAX_RETRIES 次尝试均失败；明日每日检查仍会再次运行。"
           exit 1
 
-      - name: Upload failed captcha for debugging
-        if: failure()
+      - name: Upload EUserv Debug Files
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: captcha-failed
-          path: captcha_failed.png
+          name: euserv-debug
+          path: |
+            debug_page.html
+            captcha_failed.png
           if-no-files-found: ignore
           retention-days: 7
