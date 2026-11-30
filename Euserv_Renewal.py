@@ -79,8 +79,6 @@ SMTP_HOST = os.getenv("SMTP_HOST") or (
 _smtp_port_env = os.getenv("SMTP_PORT", "")
 SMTP_PORT = int(_smtp_port_env) if _smtp_port_env and _smtp_port_env.strip() else 587
 
-# GitHub Actions 输出文件
-GITHUB_OUTPUT = os.getenv("GITHUB_OUTPUT", "")
 
 # 登录检测字符串常量
 CAPTCHA_PROMPT = "To finish the login process please solve the following captcha."
@@ -726,34 +724,14 @@ class RenewalBot:
     # ==================== 续期后检查 ====================
 
     def _log_non_renewable_servers(self, all_servers: list) -> None:
-        """记录无需续期的服务器信息并输出下次续约日期。"""
-        self.log("检测到所有服务器均无需续期。详情如下：", LogLevel.SUCCESS)
-        earliest_date = None
+        """记录尚未进入续期窗口的合同及其可续期日期。"""
+        self.log("检测到合同当前尚未进入续期窗口：", LogLevel.INFO)
         for server in all_servers:
             if not server["renewable"]:
-                self.log(f"   - 服务器 {server['id']}: 可续约日期为 {server['date']}")
-                if server["date"] and server["date"] != "未知日期":
-                    if earliest_date is None or server["date"] < earliest_date:
-                        earliest_date = server["date"]
-
-        if earliest_date and GITHUB_OUTPUT:
-            self._output_next_schedule(str(earliest_date))
-
-    def _output_next_schedule(self, date_str: str) -> None:
-        """输出下次续约日期的 cron 表达式到 GITHUB_OUTPUT。"""
-        try:
-            parts = date_str.split("-")
-            if len(parts) == 3:
-                _, month, day = parts
-                cron_expr = f"0 0 {int(day)} {int(month)} *"
-                self.log(f"📅 下次续约日期: {date_str}", LogLevel.INFO)
-                self.log(f"🔄 设置下次运行 cron: {cron_expr}", LogLevel.INFO)
-
-                with open(GITHUB_OUTPUT, "a") as f:
-                    f.write(f"next_cron={cron_expr}\n")
-                    f.write(f"next_date={date_str}\n")
-        except (ValueError, OSError) as e:
-            self.log(f"解析续约日期失败: {e}", LogLevel.WARNING)
+                self.log(
+                    f"   - 合同 {server['id']}: 下次可续期日期 {server['date'] or '暂未识别'}"
+                )
+        self.log("本次检查正常结束；每日定时检查会继续运行。", LogLevel.INFO)
 
     def _process_server_renewals(self, servers_to_renew: list) -> bool:
         """处理服务器续期，返回是否全部成功。"""
@@ -775,107 +753,141 @@ class RenewalBot:
                 all_success = False
         return all_success
 
-    def _check_post_renewal_status(self) -> None:
-        """检查续期后的服务器状态，并显示下次续约日期。"""
-        time.sleep(POST_RENEWAL_CHECK_DELAY)
-        server_list = self._fetch_server_list_with_retry()
-        servers_still_to_renew = [sv["id"] for sv in server_list if sv["renewable"]]
+    def _check_post_renewal_status(self, expected_server_ids: list[str]) -> bool:
+        """轮询 EUserv 合同列表，确认本次提交的合同已退出可续期状态。"""
+        max_attempts = 3
+        expected_ids = {str(server_id) for server_id in expected_server_ids}
 
-        if servers_still_to_renew:
-            for server_id in servers_still_to_renew:
+        for attempt in range(1, max_attempts + 1):
+            self.log(
+                f"续期结果核验：第 {attempt}/{max_attempts} 次读取 EUserv 合同状态...",
+                LogLevel.PROGRESS,
+            )
+            server_list = self._get_servers()
+            server_map = {str(server["id"]): server for server in server_list}
+            missing_ids = sorted(expected_ids - set(server_map))
+            still_renewable = sorted(
+                server_id
+                for server_id in expected_ids
+                if server_id in server_map and server_map[server_id]["renewable"]
+            )
+            missing_dates = sorted(
+                server_id
+                for server_id in expected_ids
+                if server_id in server_map
+                and (
+                    not server_map[server_id].get("date")
+                    or server_map[server_id].get("date") == "未知日期"
+                )
+            )
+
+            if not missing_ids and not still_renewable and not missing_dates:
+                for server_id in sorted(expected_ids):
+                    self.log(
+                        f"合同 {server_id} 已退出可续期状态；EUserv 显示下次可续期日期："
+                        f"{server_map[server_id]['date']}",
+                        LogLevel.SUCCESS,
+                    )
+                self.log("EUserv 合同状态核验通过。", LogLevel.CELEBRATION)
+                return True
+
+            if missing_ids:
                 self.log(
-                    f"警告: 服务器 {server_id} 在续期操作后仍显示为可续约状态。",
+                    f"合同列表中未找到本次续期对象：{', '.join(missing_ids)}",
                     LogLevel.WARNING,
                 )
-        else:
-            self.log("所有服务器均已成功续订或无需续订！", LogLevel.CELEBRATION)
+            if still_renewable:
+                self.log(
+                    f"以下合同仍显示可续期，尚不能确认续期完成：{', '.join(still_renewable)}",
+                    LogLevel.WARNING,
+                )
+            if missing_dates:
+                self.log(
+                    f"以下合同暂未读取到有效的下次续期日期：{', '.join(missing_dates)}",
+                    LogLevel.WARNING,
+                )
 
-        # 无论续约状态如何，都尝试输出下次续约日期
-        self._display_next_renewal_dates(server_list)
+            if attempt < max_attempts:
+                time.sleep(POST_RENEWAL_CHECK_DELAY)
 
-    def _fetch_server_list_with_retry(self) -> list[dict]:
-        """获取服务器列表，如果没有日期则重试一次。"""
-        server_list = self._get_servers()
-        has_valid_date = any(s["date"] and s["date"] != "未知日期" for s in server_list)
-        if not has_valid_date:
-            self.log(f"首次读取未获取到续约日期，等待 {SERVER_LIST_RETRY_DELAY} 秒后重试...")
-            time.sleep(SERVER_LIST_RETRY_DELAY)
-            server_list = self._get_servers()
-        return server_list
+        self.log(
+            "续期请求虽已提交，但未能从 EUserv 合同列表确认续期结果；本次按失败处理，"
+            "工作流将在下次每日检查时再次尝试。",
+            LogLevel.ERROR,
+        )
+        return False
 
-    def _display_next_renewal_dates(self, server_list: list[dict]) -> None:
-        """显示每台服务器的下次续约日期并输出最早日期。"""
-        earliest_date = None
-        for server in server_list:
-            if server["date"] and server["date"] != "未知日期":
-                self.log(f"   - 服务器 {server['id']}: 下次可续约日期 {server['date']}")
-                if earliest_date is None or server["date"] < earliest_date:
-                    earliest_date = server["date"]
-
-        if earliest_date:
-            self.log(f"📅 下次续约窗口开启时间: {earliest_date}", LogLevel.INFO)
-            if GITHUB_OUTPUT:
-                self._output_next_schedule(str(earliest_date))
+    # ==================== 每日检查说明 ====================
 
     # ==================== 主入口 ====================
 
     def run(self) -> int:
-        """执行续期任务的主入口。
+        """执行每日合同检查；仅在 EUserv 状态核验通过后报告续期成功。
 
         Returns:
-            EXIT_SUCCESS (0): 续约成功或无需续约
-            EXIT_FAILURE (1): 续约失败
-            EXIT_SKIPPED (2): 未到续约日期
+            EXIT_SUCCESS (0): 本次续期已核验成功
+            EXIT_FAILURE (1): 登录、续期或结果核验失败
+            EXIT_SKIPPED (2): 尚未进入续期窗口
         """
         config_ok, missing = self.validate_config()
         if not config_ok:
             self.log(f"必要的配置未设置: {', '.join(missing)}", LogLevel.ERROR)
-            if self.log_messages:
-                self.send_status_email("配置错误")
+            self.send_status_email("配置错误")
             return EXIT_FAILURE
 
-        status = "成功"
-        exit_code = EXIT_SUCCESS
+        status = "失败"
+        exit_code = EXIT_FAILURE
+
         try:
-            self.log("--- 开始 Euserv 自动续期任务 ---")
-
-            # 预加载 OCR 模型，减少首次验证码识别延迟
+            self.log("--- 开始 EUserv 自动续期每日检查 ---")
             self.prewarm_ocr()
-
             self._perform_login()
 
             all_servers = self._get_servers()
-            servers_to_renew = [server for server in all_servers if server["renewable"]]
-
             if not all_servers:
-                self.log(
-                    "未检测到任何服务器合同，请检查页面是否正常！", LogLevel.WARNING
+                raise RenewalError(
+                    "未能从 EUserv 页面解析出任何服务器合同；为避免误报成功，本次终止。"
                 )
-                status = "异常"
-                exit_code = EXIT_FAILURE
-                self._safe_refresh_session()
-            elif not servers_to_renew:
-                # 智能调度：未到续约日期，跳过执行
+
+            servers_to_renew = [server for server in all_servers if server["renewable"]]
+            if not servers_to_renew:
                 self._log_non_renewable_servers(all_servers)
-                self.log("ℹ️ 未到续约日期，跳过执行。", LogLevel.INFO)
-                status = "跳过"
-                return EXIT_SKIPPED
-            else:
-                if not self._process_server_renewals(servers_to_renew):
-                    status = "失败"
-                    exit_code = EXIT_FAILURE
-                self._safe_refresh_session()
+                status = "跳过（尚未到续期窗口）"
+                exit_code = EXIT_SKIPPED
+                return exit_code
 
-            self._check_post_renewal_status()
-            self.log("\n🏁 --- 所有工作完成 ---")
+            target_ids = [str(server["id"]) for server in servers_to_renew]
+            self.log(
+                f"检测到 {len(target_ids)} 份合同进入续期窗口：{', '.join(target_ids)}",
+                LogLevel.PROGRESS,
+            )
 
-        except (LoginError, RenewalError, PinRetrievalError, CaptchaError) as e:
+            submissions_ok = self._process_server_renewals(servers_to_renew)
+            if not submissions_ok:
+                raise RenewalError("至少一份合同的续期提交步骤失败。")
+
+            # 不把 HTTP 200 或请求提交视为续期成功；必须从合同列表复核状态。
+            if not self._check_post_renewal_status(target_ids):
+                raise RenewalError("EUserv 合同状态未能确认续期完成。")
+
+            status = "成功（已通过 EUserv 合同状态核验）"
+            exit_code = EXIT_SUCCESS
+            self.log("本次自动续期任务完成，且已通过 EUserv 合同状态核验。", LogLevel.CELEBRATION)
+
+        except (LoginError, RenewalError, PinRetrievalError, CaptchaError,
+                requests.RequestException, ValueError, KeyError) as e:
             status = "失败"
             exit_code = EXIT_FAILURE
-            self.log(f"❗ 脚本执行过程中发生致命错误: {e}")
+            self.log(f"脚本执行失败：{e}", LogLevel.ERROR)
+        except Exception as e:
+            status = "失败（未预期异常）"
+            exit_code = EXIT_FAILURE
+            self.log(f"发生未预期异常：{type(e).__name__}: {e}", LogLevel.ERROR)
         finally:
-            self._cleanup()  # 关闭 HTTP Session
-            self.send_status_email(status)
+            self._cleanup()
+            # 每日例行检查若尚未到续期窗口，不发送重复邮件；成功和失败均通知。
+            if status != "跳过（尚未到续期窗口）":
+                self.send_status_email(status)
 
         return exit_code
 
