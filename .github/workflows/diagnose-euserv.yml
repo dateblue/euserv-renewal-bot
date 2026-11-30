@@ -49,5 +49,7 @@ jobs:
           path: |
             euserv_diagnostic.txt
             euserv_page_sanitized.html
+            euserv_contract_detail_sanitized.html
+            euserv_extend_page_sanitized.html
           if-no-files-found: warn
           retention-days: 3
